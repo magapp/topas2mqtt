@@ -75,6 +75,29 @@ class MySerial: public Print {
 };
 MySerial logger;
 
+/* HTTPClient sends header and body in two separate packets. Topas sometimes answers before the body has arrived, and
+   then uses register 0 and the length from an earlier request. Collect the request and send it all at once, when
+   HTTPClient starts to wait for the response */
+class TopasClient: public NetworkClient {
+  public:
+    using NetworkClient::write;
+    size_t write(uint8_t val) override { return write(&val, 1); }
+    size_t write(const uint8_t *buffer, size_t size) override {
+      return request.concat((const char *)buffer, size) ? size : 0;
+    }
+    int available() override {
+      if (request.length() > 0) {
+        String data = request;
+        request = "";
+        NetworkClient::write((const uint8_t *)data.c_str(), data.length());
+      }
+      return NetworkClient::available();
+    }
+
+  private:
+    String request;
+};
+
 /* Telnet server that greets each new client. Output is sent to all clients */
 class TelnetConsole {
   public:
@@ -154,19 +177,40 @@ State* State_Error = machine.addState(&error);
 uint16_t tick;  // Increased every loop, every ~10 mS
 uint16_t tick_250;  // Increased every ~250 mS
 uint16_t stateCounter;  // generic counter that can be used in states
-uint16_t stateCounterMax;  // dynamic max before break
 
 /* Statistics shown in telnet status */
 uint32_t idle_started;  // millis() when idle started
 uint32_t topas_last_ok;  // millis() of last valid response from Topas
 uint32_t topas_reads;  // number of read cycles since boot
-uint8_t topas_requests;  // requests in the latest read cycle
-uint8_t topas_requests_ok;  // valid responses in the latest read cycle
+int8_t topas_rssi;  // signal strength to Topas wifi in the latest read cycle
+String topas_error;  // reason why the latest request failed
 
 /* Topas variables */
 const uint16_t DEFAULT_REG_TTL = 3600;  // Seconds before register has expired
 const uint16_t MAX_PARSED_BUFFER = 20;
 uint16_t register_table[500][3];  // Storage for max 500 registers [0] = reg, [1] = value, [2] = ttl
+
+const uint8_t TOPAS_MAX_ATTEMPTS = 3;  // per block of registers
+const uint16_t TOPAS_START_DELAY = 3000;  // ms from wifi is connected to first request
+const uint16_t TOPAS_REQUEST_DELAY = 1000;  // ms between requests
+const uint16_t TOPAS_RETRY_DELAY = 2000;  // ms before a failed request is sent again
+const uint32_t TOPAS_READ_TIMEOUT = 120000;  // ms, max time for a complete read cycle
+
+/* Blocks of registers to read from Topas, and the result of the latest read cycle */
+struct topas_block {
+  uint16_t reg;  // first register
+  uint16_t count;
+  uint8_t attempts;
+  bool ok;
+  uint16_t duration;  // ms for the latest attempt
+  String error;  // reason for the latest failed attempt
+} topas_blocks[] = {
+  {1, 4}, {64, 9}, {213, 1}, {1002, 47}, {11050, 18}, {10000, 8}, {11000, 50}, {10058, 1},
+  {10112, 2},  // signals, must be after 10000
+};
+const uint8_t TOPAS_BLOCKS = sizeof(topas_blocks) / sizeof(topas_blocks[0]);
+uint8_t topas_block_index;  // block to read next
+uint32_t topas_next_request;  // millis() when next request is sent
 
 struct parsed_register {
   String value;
@@ -209,7 +253,7 @@ void setup() {
   State_SetupWifiTopas->addTransition(&waitTimeout, State_Error);
 
   State_ReadTopas->addTransition(&waitTimeout, State_DisconnectWifiTopas);
-  State_ReadTopas->addTransition(&checkStateCounter, State_DisconnectWifiTopas);
+  State_ReadTopas->addTransition(&checkTopasDone, State_DisconnectWifiTopas);
   State_DisconnectWifiTopas->addTransition(&waitTimeout, State_SetupWifi);
 
   State_EepromSave->addTransition(&waitTimeout, State_Error);
@@ -337,47 +381,53 @@ void disconnectWifiTopas(void) {
 void readTopas(void) {
   if (machine.executeOnce) {
     logger.println("Topas: Read data");
-    timeoutTimer.set(60000);
+    timeoutTimer.set(TOPAS_READ_TIMEOUT);
     timeoutTimer.start();
-    stateCounter = 0;
-    stateCounterMax = 1100;
     topas_reads++;
-    topas_requests = 0;
-    topas_requests_ok = 0;
+    topas_rssi = WiFi.RSSI();
+    topas_block_index = 0;
+    topas_next_request = millis() + TOPAS_START_DELAY;
+    for (uint8_t i = 0; i < TOPAS_BLOCKS; i++) {
+      topas_blocks[i].attempts = 0;
+      topas_blocks[i].ok = false;
+      topas_blocks[i].duration = 0;
+      topas_blocks[i].error = "";
+    }
     clearRegisterTable();  // only report values from the latest read, never old ones
     return;
   }
 
   rgbBlink(LED_COLOR_PINK);
 
-  // Don't do all requests at the same cycle (each cycle is ~10 ms)
-  switch (stateCounter) {
-    case 300:
-      getSaveRegistry(1, 4);
-      break;
-    case 400:
-      getSaveRegistry(64, 9);
-      break;
-    case 500:
-      getSaveRegistry(213, 1);
-      break;
-    case 600:
-      getSaveRegistry(1005, 44);
-      break;
-    case 700:
-      getSaveRegistry(11050, 18);
-      break;
-    case 800:
-      getSaveRegistry(10000, 8);
-      break;
-    case 900:
-      getSaveRegistry(11000, 50);
-      break;
-    case 1000:
-      getSaveRegistry(10058, 1);
-      break;
+  // Max one request each cycle
+  if (topas_block_index >= TOPAS_BLOCKS || (int32_t)(millis() - topas_next_request) < 0) {
+    return;
   }
-  stateCounter++;
+
+  struct topas_block &block = topas_blocks[topas_block_index];
+  if (block.reg == 10112 && !hasSignals()) {
+    topas_block_index++;
+    return;
+  }
+
+  uint32_t started = millis();
+  block.attempts++;
+  block.ok = getSaveRegistry(block.reg, block.count);
+  block.duration = millis() - started;
+  if (!block.ok) {
+    block.error = topas_error;
+    logger.println("Topas: register " + String(block.reg) + " attempt " + String(block.attempts) + " failed, " + topas_error);
+  }
+  if (block.ok || block.attempts >= TOPAS_MAX_ATTEMPTS) {
+    topas_block_index++;
+  }
+  topas_next_request = millis() + (block.ok ? TOPAS_REQUEST_DELAY : TOPAS_RETRY_DELAY);
+}
+
+/* Signals are only available when bit 4 is set in the status register */
+bool hasSignals(void) {
+  uint16_t status = 0;
+  return getRegister(10000, status) && (status & 8);
 }
 
 void clearRegisterTable(void) {
@@ -559,8 +609,8 @@ bool checkSendRegisters(void) {
   return eeprom.send_registers == 0;
 }
 
-bool checkStateCounter(void) {
-  return stateCounter == stateCounterMax;
+bool checkTopasDone(void) {
+  return topas_block_index >= TOPAS_BLOCKS;
 }
 
 void startConfigurationManager(void) {
@@ -862,7 +912,7 @@ void printStatus(Print &out) {
   printRow(out, "Poll interval", formatDuration(eeprom.poll_interval));
   printRow(out, "Reads since boot", String(topas_reads));
   if (topas_reads > 0) {
-    printRow(out, "Latest read", String(topas_requests_ok) + " of " + String(topas_requests) + " requests ok");
+    printRow(out, "Signal", String(topas_rssi) + " dBm (at latest read)");
   }
   printRow(out, "Last response", topas_last_ok ? formatDuration((now - topas_last_ok) / 1000) + " ago" : String("none since boot"));
   if (machine.currentState == State_Idle->index) {
@@ -871,7 +921,38 @@ void printStatus(Print &out) {
     printRow(out, "Next read", elapsed < interval ? "in " + formatDuration((interval - elapsed) / 1000) : String("now"));
   }
   printRow(out, "Registers", String(countRegisters()));
+
+  if (topas_reads > 0) {
+    out.print("\r\n--- Latest read from Topas -------------\r\n");
+    for (uint8_t i = 0; i < TOPAS_BLOCKS; i++) {
+      String label = String(topas_blocks[i].reg);
+      if (topas_blocks[i].count > 1) {
+        label += "-" + String(topas_blocks[i].reg + topas_blocks[i].count - 1);
+      }
+      printRow(out, label.c_str(), topasBlockToText(i));
+    }
+  }
   out.print("\r\n");
+}
+
+/* Result of the latest read of a block, e.g. "ok, 120 ms, attempt 2 (read Timeout)" */
+String topasBlockToText(uint8_t index) {
+  const struct topas_block &block = topas_blocks[index];
+  if (block.attempts == 0) {
+    uint16_t status = 0;
+    if (block.reg == 10112 && getRegister(10000, status) && !(status & 8)) {
+      return "not needed, no signals";
+    }
+    return "not read";
+  }
+  if (!block.ok) {
+    return "FAILED, " + String(block.duration) + " ms, " + String(block.attempts) + " attempts (" + block.error + ")";
+  }
+  String text = "ok, " + String(block.duration) + " ms";
+  if (block.attempts > 1) {
+    text += ", attempt " + String(block.attempts) + " (" + block.error + ")";
+  }
+  return text;
 }
 
 void printValues(Print &out) {
@@ -1128,9 +1209,12 @@ String getTopic(String t) {
 bool getSaveRegistry(uint16_t e, uint16_t t) {
   String http_data;  // Receive buffer for data from http request
 
-  topas_requests++;
+  topas_error = "";
   http_data = fetchRegistry(e, t);
   if (http_data.length() == 0) {
+    if (topas_error == "") {
+      topas_error = "empty response";
+    }
     logger.println("Topas: no data");
     return false;
   }
@@ -1138,22 +1222,22 @@ bool getSaveRegistry(uint16_t e, uint16_t t) {
     logger.println("Topas: problem parse");
     return false;
   }
-  topas_requests_ok++;
   topas_last_ok = millis();
   return true;
 }
 
 String fetchRegistry(uint16_t e, uint16_t t) {
+  TopasClient client;  // must be declared before http, which uses it until it is destroyed
   HTTPClient http;
   String http_data = "";
 
-  if (http.begin(wifiClient, eeprom.topas_url)) {
+  if (http.begin(client, eeprom.topas_url)) {
     // http.addHeader("Content-Type", "application/x-www-form-urlencoded");
 
     logger.println(eeprom.topas_url);
     logger.println("HTTP: POST l=" + String(t) + " i=" + String(e));
     String postData = "l=" + String(t) + "&";
-    postData += "p=0&";
+    postData += "p=1&";  // same as Topas own web page
     postData += "i=" + String(e) + "&";
     postData += "d=0";
 
@@ -1163,7 +1247,8 @@ String fetchRegistry(uint16_t e, uint16_t t) {
 
 
     if (httpCode != HTTP_CODE_OK) {
-      logger.println("HTTP: Failed " + http.errorToString(httpCode));
+      topas_error = httpCode < 0 ? "HTTP: " + http.errorToString(httpCode) : "HTTP status " + String(httpCode);
+      logger.println("HTTP: Failed " + topas_error);
       return http_data;
     }
 
@@ -1191,7 +1276,7 @@ bool parseRegister(const String &http_data, uint16_t first_reg, uint16_t count) 
       continue;
     }
     if (!isxdigit((unsigned char)c)) {
-      logger.println("Topas: response is not hex");
+      topas_error = "response is not hex";
       return false;
     }
     uint8_t nibble = (c <= '9') ? c - '0' : (c | 0x20) - 'a' + 10;
@@ -1199,7 +1284,7 @@ bool parseRegister(const String &http_data, uint16_t first_reg, uint16_t count) 
     digits++;
     if (digits == 2) {
       if (len >= MAX_BYTES) {
-        logger.println("Topas: response too long");
+        topas_error = "response too long";
         return false;
       }
       buffer[len++] = current;
@@ -1208,17 +1293,23 @@ bool parseRegister(const String &http_data, uint16_t first_reg, uint16_t count) 
     }
   }
 
-  if (digits != 0 || len < 14) {  // header (7) + at least one value (2) + trailer (5)
-    logger.println("Topas: response incomplete");
+  // An error response has no values and is shorter, so check status before length
+  if (digits == 0 && len >= 6 && buffer[3] != 0xF1) {
+    topas_error = buffer[3] == 0xFF ? "Topas: " + topasErrorToText(buffer[5]) : "unknown status " + String(buffer[3]);
     return false;
   }
-  if (buffer[3] != 0xF1) {
-    logger.println("Topas: error response, status " + String(buffer[3]) + " code " + String(buffer[5]));
+  if (digits != 0 || len < 14) {  // header (7) + at least one value (2) + trailer (5)
+    topas_error = "response incomplete, " + String(len) + " bytes";
     return false;
   }
   uint16_t reg = buffer[5] | (buffer[6] << 8);
   if (reg != first_reg) {
-    logger.println("Topas: unexpected register " + String(reg) + ", expected " + String(first_reg));
+    topas_error = "got register " + String(reg) + ", expected " + String(first_reg) + ", data:" + http_data.substring(0, 60);
+    return false;
+  }
+
+  if ((len - 12) / 2 < count) {  // header (7) + trailer (5)
+    topas_error = "got " + String((len - 12) / 2) + " registers, expected " + String(count);
     return false;
   }
 
@@ -1228,6 +1319,21 @@ bool parseRegister(const String &http_data, uint16_t first_reg, uint16_t count) 
     count--;
   }
   return true;
+}
+
+/* Error codes from Topas own web page */
+String topasErrorToText(uint8_t code) {
+  switch (code) {
+    case 1:
+      return "communication error";
+    case 2:
+      return "insufficient permissions";
+    case 3:
+      return "value out of range";
+    case 4:
+      return "busy, previous command is being processed";
+  }
+  return "unknown error " + String(code);
 }
 
 bool saveRegister(uint16_t reg, uint16_t value) {
@@ -1254,12 +1360,242 @@ bool saveRegister(uint16_t reg, uint16_t value) {
   return true;
 }
 
+/* Get value of a saved register, returns false if it hasn't been read */
+bool getRegister(uint16_t reg, uint16_t &value) {
+  for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
+    if (register_table[i][0] == reg) {
+      value = register_table[i][1];
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Scale for water flow: 1, 10, 100 or 1000. Returns false if unknown */
+bool getFlowScale(uint16_t &scale) {
+  uint16_t exponent = 0;
+  if (!getRegister(1027, exponent) || exponent > 3) {
+    return false;
+  }
+  scale = 1;
+  while (exponent-- > 0) {
+    scale *= 10;
+  }
+  return true;
+}
+
+/* Capacity register is 0 if there is no tank, and 65535 if tank 2 is shared with tank 1 */
+bool hasChemicalTank(uint16_t capacity_reg) {
+  uint16_t capacity = 0;
+  return getRegister(capacity_reg, capacity) && capacity != 0 && capacity != 65535;
+}
+
+/* Text is stored with two characters per register, low byte first */
+String registersToText(uint16_t first_reg, uint16_t count) {
+  String text = "";
+  for (uint16_t i = 0; i < count; i++) {
+    uint16_t value = 0;
+    getRegister(first_reg + i, value);
+    if (value & 0xFF) {
+      text += (char)(value & 0xFF);
+    }
+    if (value >> 8) {
+      text += (char)(value >> 8);
+    }
+  }
+  return text;
+}
+
+String litersToM3(uint32_t liters) {
+  return String(liters / 1000.0, 3);
+}
+
+void setParsed(struct parsed_register &parsed, const String &data, const String &value) {
+  parsed.data = data;
+  parsed.value = value;
+}
+
+/* Skip values that are missing or out of range */
+void setParsedNumber(struct parsed_register &parsed, const String &data, uint16_t value) {
+  if (value != 65535) {
+    setParsed(parsed, data, String(value));
+  }
+}
+
 void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_of_parsed_registers[]) {
+
+  const uint16_t raw = value;  // unsigned value, 65535 = missing or out of range
+  uint16_t other = 0;  // value of a related register
 
   list_of_parsed_registers[0].value = String(value).toInt();
   list_of_parsed_registers[0].data = "";
 
+  // Amount of cleared water day 1-10, two registers per day (low word first), in liters
+  if (reg >= 11028 && reg <= 11046 && reg % 2 == 0) {
+    uint16_t day = (reg - 11026) / 2;
+    uint16_t days = 0;  // number of days in history
+    if (getRegister(11026, days) && day <= days && getRegister(reg - 1, other)) {
+      setParsed(list_of_parsed_registers[0], "amount_cleared_water_day_" + String(day), litersToM3(((uint32_t)raw << 16) | other));
+    }
+    return;
+  }
+
   switch (reg) {
+    case 1:
+      setParsed(list_of_parsed_registers[0], "serial_number", registersToText(1, 4));
+      break;
+
+    /* Signals S1-S10, two bits each in 10112 (low word) and 10113. All are off if bit 4 in the status register isn't set */
+    case 10000:
+      {
+        uint32_t signals = 0;
+        if (raw & 8) {
+          uint16_t high = 0;
+          if (!getRegister(10112, other) || !getRegister(10113, high)) {
+            break;  // couldn't be read, state is unknown
+          }
+          signals = ((uint32_t)high << 16) | other;
+        }
+        for (uint8_t i = 0; i < 10; i++) {
+          setParsed(list_of_parsed_registers[i], "signal_s" + String(i + 1), signalToText((signals >> (i * 2)) & 3));
+        }
+      }
+      break;
+
+    /* Settings */
+    case 1002:
+      setParsedNumber(list_of_parsed_registers[0], "setting_eco_mode_timer", raw);  // in hours
+      break;
+    case 1018:
+      setParsedNumber(list_of_parsed_registers[0], "setting_sedimentation_time", raw);  // in minutes
+      break;
+    case 1021:
+      setParsedNumber(list_of_parsed_registers[0], "setting_max_desalination_time", raw);  // in minutes
+      break;
+    case 1024:
+      setParsedNumber(list_of_parsed_registers[0], "setting_regulation_interval", raw);  // in days
+      break;
+    case 1025:
+      setParsedNumber(list_of_parsed_registers[0], "setting_contamination_factor", raw);  // in percent
+      break;
+    case 1034:
+      setParsedNumber(list_of_parsed_registers[0], "setting_max_drain_time", raw);  // in minutes
+      break;
+    case 1035:
+      setParsedNumber(list_of_parsed_registers[0], "setting_max_overload_time", raw);  // in minutes
+      break;
+    case 1036:
+      setParsedNumber(list_of_parsed_registers[0], "setting_max_denitri_recirculation_time", raw);  // in minutes
+      break;
+    case 1037:
+      setParsedNumber(list_of_parsed_registers[0], "setting_raw_water_pumping_time", raw);  // in minutes
+      break;
+    case 1044:
+      setParsed(list_of_parsed_registers[0], "sand_filter", (raw & 2) ? "1" : "0");
+      break;
+
+    /* Chemicals (flockningsmedel), only reported if the tank exists */
+    case 1040:
+      setParsed(list_of_parsed_registers[0], "chemical_tank_capacity", String(raw / 10.0, 1));  // in liters, 0 = no tank
+      break;
+    case 1041:
+      if (hasChemicalTank(1040)) {
+        setParsedNumber(list_of_parsed_registers[0], "chemical_pump_performance", raw);  // in ml/min
+      }
+      break;
+    case 1042:
+      if (hasChemicalTank(1040)) {
+        setParsedNumber(list_of_parsed_registers[0], "chemical_dose", raw);  // in ml/m3
+      }
+      break;
+    case 1043:
+      if (hasChemicalTank(1040)) {
+        setParsedNumber(list_of_parsed_registers[0], "chemical_min_process_tank_level", raw);  // in percent between min and max
+      }
+      break;
+    case 1048:
+      setParsed(list_of_parsed_registers[0], "chemical_tank_shared", raw == 65535 ? "1" : "0");
+      if (raw != 65535) {
+        setParsed(list_of_parsed_registers[1], "chemical2_tank_capacity", String(raw / 10.0, 1));  // in liters, 0 = no tank
+      }
+      break;
+    case 11052:
+    case 11066:
+      if (raw != 65535 && hasChemicalTank(reg == 11052 ? 1040 : 1048)) {
+        setParsed(list_of_parsed_registers[0], reg == 11052 ? "chemical_remaining" : "chemical2_remaining", String(raw / 10.0, 1));  // in liters
+      }
+      break;
+    case 11053:
+    case 11067:
+      if (raw != 65535 && hasChemicalTank(reg == 11053 ? 1040 : 1048)) {
+        String name = reg == 11053 ? "chemical_remaining" : "chemical2_remaining";
+        setParsed(list_of_parsed_registers[0], name + "_percent", String(raw & 0x7F));
+        setParsed(list_of_parsed_registers[1], name + "_days", String(raw >> 7));
+      }
+      break;
+
+    /* Clock in Topas, 10003 = hour and minute, 10004 = second, 10005 = date */
+    case 10005:
+      {
+        uint16_t second = 0;
+        if (getRegister(10003, other) && getRegister(10004, second)) {
+          char buffer[32];
+          snprintf(buffer, sizeof(buffer), "%04u-%02u-%02u %02u:%02u:%02u", 2000 + (raw >> 9), (raw >> 5) & 0x0F, raw & 0x1F,
+            other >> 8, other & 0xFF, second);
+          setParsed(list_of_parsed_registers[0], "clock", buffer);
+        }
+      }
+      break;
+
+    case 10058:
+      setParsed(list_of_parsed_registers[0], "gsm_signal", String(min((raw & 0xFF) * 100 / 30, 100)));  // in percent
+      setParsed(list_of_parsed_registers[1], "gsm_state", gsmStateToText(raw >> 8));
+      break;
+
+    case 11051:
+      setParsed(list_of_parsed_registers[0], "mode", modeToText(raw));
+      break;
+
+    /* Analog inputs */
+    case 11054:
+    case 11056:
+      if (raw != 65535) {
+        setParsed(list_of_parsed_registers[0], reg == 11054 ? "input_av1" : "input_av2", String(raw / 100.0, 2));  // in V
+      }
+      break;
+    case 11055:
+    case 11057:
+      if (raw != 65535) {
+        setParsed(list_of_parsed_registers[0], reg == 11055 ? "input_ai1" : "input_ai2", String(raw / 100.0, 2));  // in mA
+        if (reg == 11055 && raw >= 400) {  // 4-20 mA sensor, below 4 mA = not connected or below 0 degrees
+          setParsed(list_of_parsed_registers[1], "input_ai1_temperature", String((raw - 400) / 16.0, 1));  // in celsius
+        }
+      }
+      break;
+
+    /* Water flow, scale is set by register 1027 */
+    case 11058:
+      if (raw != 65535 && getFlowScale(other)) {
+        setParsed(list_of_parsed_registers[0], "total_cleared_water", String((uint32_t)raw * other));  // in m3
+      }
+      break;
+    case 11065:
+      {
+        uint16_t flow_meter = 0;
+        if (raw != 65535 && getRegister(213, flow_meter) && (flow_meter & 0xFF) && getFlowScale(other)) {
+          setParsed(list_of_parsed_registers[0], "total_flow_meter", String((uint32_t)raw * other));  // in m3
+        }
+      }
+      break;
+    case 11059:
+    case 11060:
+    case 11062:
+      if (raw != 65535 && getFlowScale(other)) {
+        String name = reg == 11059 ? "average_inflow" : reg == 11060 ? "average_inflow_regulation_interval" : "max_daily_inflow";
+        setParsed(list_of_parsed_registers[0], name, litersToM3((uint32_t)raw * other));  // in m3
+      }
+      break;
+
     case 11000:
       list_of_parsed_registers[0].data = "current_process_tank_level";
       break;
@@ -1347,7 +1683,7 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
         list_of_parsed_registers[1].value = "0";
       }
 
-      list_of_parsed_registers[2].data = "v1o_process_tank";
+      list_of_parsed_registers[2].data = "v1o_ackumulator_tank";
       if (value & 0b0000000000000100) {
         list_of_parsed_registers[2].value = "1";
       } else {
@@ -1361,7 +1697,7 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
         list_of_parsed_registers[3].value = "0";
       }
 
-      list_of_parsed_registers[4].data = "v3o_denitri_filling";
+      list_of_parsed_registers[4].data = "v3o_decanter_filling";
       if (value & 0b0000000000010000) {
         list_of_parsed_registers[4].value = "1";
       } else {
@@ -1375,14 +1711,14 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
         list_of_parsed_registers[5].value = "0";
       }
 
-      list_of_parsed_registers[6].data = "pr2_level_process_tank";  //  Bräddningsnivå i utjämningstank
+      list_of_parsed_registers[6].data = "pr2_level_ackumulator_tank";  //  Bräddningsnivå i utjämningstank
       if (value & 0b0000000001000000) {
         list_of_parsed_registers[6].value = "1";
       } else {
         list_of_parsed_registers[6].value = "0";
       }
 
-      list_of_parsed_registers[7].data = "pr3_level_process_tank";   // Bräddningsnivå i utjämningstank
+      list_of_parsed_registers[7].data = "pr3_level_ackumulator_tank";   // Bräddningsnivå i utjämningstank
       if (value & 0b000000010000000) {
         list_of_parsed_registers[7].value = "1";
       } else {
@@ -1443,7 +1779,7 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
       list_of_parsed_registers[0].data = "duration_sedimentation";  // in minutes
       break;
     case 11007:
-      list_of_parsed_registers[0].data = "duration_denitri_filling";  // in minutes
+      list_of_parsed_registers[0].data = "duration_decanter_filling";  // in minutes
       break;
     case 11008:
       list_of_parsed_registers[0].data = "duration_desalination";  // in minutes
@@ -1461,7 +1797,10 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
       list_of_parsed_registers[0].data = "duration_denitri_recirculation";  // in minutes
       break;
     case 11025:
-      list_of_parsed_registers[0].data = "amount_cleared_water_today";  // in m3
+      // 32 bit value in liters, 11024 is the low word
+      if (getRegister(11024, other)) {
+        setParsed(list_of_parsed_registers[0], "amount_cleared_water_today", litersToM3(((uint32_t)raw << 16) | other));  // in m3
+      }
       break;
 
     case 11047:
@@ -1529,21 +1868,21 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
       }
 
       list_of_parsed_registers[5].data = "E110";  // Air pressure drop in ackumulator tank (Utjämningstank tryckfall)
-      if (value & 0b0000000000100000) {
+      if (value & 0b0000000001000000) {
         list_of_parsed_registers[5].value = "1";
       } else {
         list_of_parsed_registers[5].value = "0";
       }
 
       list_of_parsed_registers[6].data = "E111";  //  Air pressure drop in bio-reactor tank (Processtank tryckfall)
-      if (value & 0b0000000001000000) {
+      if (value & 0b0000000010000000) {
         list_of_parsed_registers[6].value = "1";
       } else {
         list_of_parsed_registers[6].value = "0";
       }
 
       list_of_parsed_registers[7].data = "E150";  // Critical temperature of control unit (Avloppsreningsverket är överhettat)
-      if (value & 0b000000010000000) {
+      if (value & 0b0000000100000000) {
         list_of_parsed_registers[7].value = "1";
       } else {
         list_of_parsed_registers[7].value = "0";
@@ -1627,3 +1966,42 @@ String stateToText(int state) {
   return "Unknown";
 }
 
+String modeToText(uint16_t mode) {
+  switch(mode) {
+    case 0:
+      return "Off";
+    case 1:
+      return "Automatic";
+    case 2:
+      return "Manual";
+    case 3:
+      return "Service";
+  }
+  return "Unknown";
+}
+
+String signalToText(uint8_t signal) {
+  switch(signal) {
+    case 1:
+      return "Warning";  // Varning
+    case 2:
+      return "Failure";  // Fel
+    case 3:
+      return "Emergency";  // Haveri
+  }
+  return "Off";
+}
+
+String gsmStateToText(uint16_t state) {
+  switch(state) {
+    case 1:
+      return "Offline";
+    case 2:
+      return "Online";
+    case 3:
+      return "Reset";
+    case 4:
+      return "Recovery";
+  }
+  return "Unknown";
+}
