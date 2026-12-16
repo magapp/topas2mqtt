@@ -5,7 +5,7 @@
 #include <neotimer.h>       // https://github.com/jrullan/neotimer
 // #include <ESPmDNS.h>
 #include <NetworkUdp.h>
-#include <TelnetStream.h>
+#include <lwip/sockets.h>
 #include <Print.h>
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
@@ -61,6 +61,7 @@ struct eeprom_storage {
   uint16_t mqtt_server_port;
 
   uint16_t poll_interval;
+  uint8_t send_registers;  // if != 0, send all registers to mqtt each cycle
 
 } eeprom;
 
@@ -73,6 +74,40 @@ class MySerial: public Print {
     size_t write(const uint8_t *buffer, size_t size) override;   // Overriding base functionality
 };
 MySerial logger;
+
+/* Telnet server that greets each new client. Output is sent to all clients */
+class TelnetConsole {
+  public:
+    void begin(void);
+    void end(void);
+    void loop(void);  // accept new clients
+    bool connected(void);  // true if any client is connected
+    int read(void);  // next character from any client, -1 if none
+    Print &lastClient(void);  // client that sent the last character
+    void stopLastClient(void);
+    void write(const uint8_t *buffer, size_t size);
+
+  private:
+    /* Print to one single client */
+    class ClientPrint: public Print {
+      public:
+        ClientPrint(TelnetConsole &console): console(console) {}
+        size_t write(uint8_t val) override { return write(&val, 1); }
+        size_t write(const uint8_t *buffer, size_t size) override { return console.writeClient(index, buffer, size); }
+        uint8_t index = 0;
+      private:
+        TelnetConsole &console;
+    };
+
+    size_t writeClient(uint8_t index, const uint8_t *buffer, size_t size);
+
+    static const uint32_t WRITE_TIMEOUT = 1000;  // ms before a client that doesn't receive is dropped
+    static const uint8_t MAX_CLIENTS = 4;
+    NetworkServer server = NetworkServer(TELNET_PORT);
+    NetworkClient clients[MAX_CLIENTS];
+    uint8_t skip[MAX_CLIENTS] = {0};  // telnet negotiation to ignore: 2 = command is next, 1 = option is next
+    ClientPrint reply = ClientPrint(*this);
+} telnet;
 
 Freenove_ESP32_WS2812 rgb_driver = Freenove_ESP32_WS2812(1, LED_RGB, 0, TYPE_GRB);
 
@@ -121,6 +156,13 @@ uint16_t tick_250;  // Increased every ~250 mS
 uint16_t stateCounter;  // generic counter that can be used in states
 uint16_t stateCounterMax;  // dynamic max before break
 
+/* Statistics shown in telnet status */
+uint32_t idle_started;  // millis() when idle started
+uint32_t topas_last_ok;  // millis() of last valid response from Topas
+uint32_t topas_reads;  // number of read cycles since boot
+uint8_t topas_requests;  // requests in the latest read cycle
+uint8_t topas_requests_ok;  // valid responses in the latest read cycle
+
 /* Topas variables */
 const uint16_t DEFAULT_REG_TTL = 3600;  // Seconds before register has expired
 const uint16_t MAX_PARSED_BUFFER = 20;
@@ -150,6 +192,7 @@ void setup() {
   State_SetupMqtt->addTransition(&checkSetupMqtt, State_SendMqttReportParsed);
   State_SetupMqtt->addTransition(&waitTimeout, State_Error);
   State_SendMqttReportParsed->addTransition(&checkMqttReportRegisters, State_SendMqttReportRegisters);
+  State_SendMqttReportRegisters->addTransition(&checkSendRegisters, State_SetupIdle);
   State_SendMqttReportRegisters->addTransition(&checkMqttReportRegisters, State_SetupIdle);
 
   /* Idle */
@@ -184,12 +227,7 @@ void setup() {
   EEPROM.begin(sizeof(eeprom));
   EEPROM.get(0, eeprom);
 
-  /* Clear register_table */
-  for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
-    register_table[i][0] = 0;
-    register_table[i][1] = 0;
-    register_table[i][2] = 0;
-  }
+  clearRegisterTable();
 
   /* Setup serial port and flush */
   Serial.begin(115200);
@@ -202,6 +240,7 @@ void setup() {
 void loop() {
   ArduinoOTA.handle();
   machine.run();
+  telnet.loop();
   processCommands();
   mqttClient.loop();
 
@@ -260,17 +299,9 @@ void disconnectWifi(void) {
   }
 
   switch(stateCounter) {
-    case 100:
-      {
-        if (mqttClient.connected()) {
-          String topic = getTopic("online");
-          mqttClient.publish(topic.c_str(), "0");
-        }
-      }
-      break;
-
     case 200:
       {
+        /* Clean disconnect: broker discards the last will, so online stays 1 between cycles */
         if (mqttClient.connected()) {
           mqttClient.disconnect();
         }
@@ -282,9 +313,7 @@ void disconnectWifi(void) {
       break;
 
     case 250:
-      TelnetStream.flush();
-      TelnetStream.stop();
-      TelnetStream.end();
+      telnet.end();
       break;
 
     case 350:
@@ -312,6 +341,10 @@ void readTopas(void) {
     timeoutTimer.start();
     stateCounter = 0;
     stateCounterMax = 1100;
+    topas_reads++;
+    topas_requests = 0;
+    topas_requests_ok = 0;
+    clearRegisterTable();  // only report values from the latest read, never old ones
     return;
   }
 
@@ -347,6 +380,10 @@ void readTopas(void) {
   stateCounter++;
 }
 
+void clearRegisterTable(void) {
+  memset(register_table, 0, sizeof(register_table));
+}
+
 void registerTableTTL(void) {
   // Decrease TTL for registers saved in memory and remove expired registers
   for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
@@ -370,7 +407,7 @@ void registerTableTTL(void) {
 
 void setupStream(void) {
   if (machine.executeOnce) {
-    TelnetStream.begin(TELNET_PORT);
+    telnet.begin();
     logger.println("Stream: Setup");
     logger.println("Stream: Waiting for client");
     // dummy wait so client has time to connect
@@ -402,9 +439,7 @@ void setupOta(void) {
       .onEnd([]() {
         logger.println("");
         logger.println("OTA: End");
-        TelnetStream.flush();
-        TelnetStream.stop();
-        TelnetStream.end();
+        telnet.end();
       })
       .onProgress([](unsigned int progress, unsigned int total) {
         if (progress % 1000 == 0) {
@@ -451,9 +486,6 @@ uint16_t publish_register_index;  // static to keep track of published registers
 
 void sendMqttReportRegisters(void) {
   if (machine.executeOnce) {
-    String topic = getTopic("online");
-    mqttClient.publish(topic.c_str(), "1");
-
     logger.println("MQTT: Send registers");
     publish_register_index = 0;
   }
@@ -482,9 +514,6 @@ void sendMqttReportRegisters(void) {
 
 void sendMqttReportParsed(void) {
   if (machine.executeOnce) {
-    String topic = getTopic("online");
-    mqttClient.publish(topic.c_str(), "1");
-
     logger.println("MQTT: Send parsed");
     publish_register_index = 0;
   }
@@ -523,6 +552,11 @@ void sendMqttReportParsed(void) {
 
 bool checkMqttReportRegisters(void) {
   return publish_register_index >= (sizeof(register_table) / sizeof(register_table[0]));
+}
+
+bool checkSendRegisters(void) {
+  // If send_register is true, dont change state
+  return eeprom.send_registers == 0;
 }
 
 bool checkStateCounter(void) {
@@ -584,6 +618,7 @@ bool checkSetupWifi(void) {
 bool checkSetupMqtt(void) {
   if (mqttClient.connected()) {
     logger.println("MQTT: Connected");
+    mqttClient.publish(getTopic("online").c_str(), "1", true);  // retained, once per connection
     // mqttClient.subscribe(getTopic("command").c_str());
     ledRGB(LED_COLOR_OFF);
     return true;
@@ -594,7 +629,9 @@ bool checkSetupMqtt(void) {
     client_id += String(WiFi.macAddress());
     client_id.replace(":", "");
 
-    if (!mqttClient.connect(client_id.c_str(), eeprom.mqtt_username, eeprom.mqtt_password)) {
+    /* Last will: broker sets online to 0 if the connection is lost unexpectedly (QoS 1, retained) */
+    String will_topic = getTopic("online");
+    if (!mqttClient.connect(client_id.c_str(), eeprom.mqtt_username, eeprom.mqtt_password, will_topic.c_str(), 1, true, "0")) {
       logger.println("MQTT: " + String(mqttClient.state()));
     }
   }
@@ -637,7 +674,7 @@ bool checkButtonNotPressed(void) {
 }
 
 bool waitStreamConnected(void) {
-  return TelnetStream.available();  // wait until client connects
+  return telnet.connected();  // wait until client connects
 }
 
 /* ----- Callbacks ----- */
@@ -699,6 +736,7 @@ void saveEeprom(void) {
 
 void setupIdle(void) {
   logger.println("IDLE");
+  idle_started = millis();
   timeoutTimer.set(eeprom.poll_interval * 1000);  // wait until connect to Topas
   timeoutTimer.start();
 }
@@ -712,47 +750,325 @@ void idle(void) {
   rgbBlinkSlow(LED_COLOR_GREEN_4);
 }
 
+/* ----- Telnet console ----- */
+
 void processCommands(void) {
-  switch (TelnetStream.read()) {
-    case 'r':
-      logger.println("Restarting");
-      delay(100);
-      TelnetStream.flush();
-      TelnetStream.stop();
-      TelnetStream.end();
-      delay(100);
-      ESP.restart();
+  int command = telnet.read();
+  if (command <= ' ') {
+    return;  // nothing received, or line break/space
+  }
+  Print &out = telnet.lastClient();
+
+  switch (command) {
+    case 'h':
+    case '?':
+      printHelp(out);
+      break;
+    case 's':
+      printStatus(out);
+      break;
+    case 'v':
+      printValues(out);
+      break;
+    case 'l':
+      printRegisters(out);
       break;
     case 'i':
       logger.println("Idle state");
       machine.transitionTo(State_Idle);
       break;
-    case 's':
-      logger.println("--- Status ----");
-      logger.print("IP: ");
-      logger.println(WiFi.localIP());
-      logger.println("SSID: " + String(eeprom.wifi_ssid));
-
-      logger.println("MQTT-server: " + String(eeprom.mqtt_server));
-      logger.println("Topas SSID: " + String(eeprom.topas_ssid));
-      logger.println("Topas password: " + String(eeprom.topas_password));
-      logger.println("Topas URL: " + String(eeprom.topas_url));
-      logger.println("Poll interval: " + String(eeprom.poll_interval));
-
-      logger.println("--- Register ---");
-      for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
-        if (register_table[i][0] != 0) {
-          logger.println("Reg: " + String(register_table[i][0]) + "=" + String(register_table[i][1]) + " TTL: " + String(register_table[i][2]));
-        }
-      }
-
+    case 't':
+      logger.println("Toggle send_register");
+      if (eeprom.send_registers == 0) {
+        eeprom.send_registers = 1;
+      } else {
+        eeprom.send_registers = 0;
+      } 
+      machine.transitionTo(State_EepromSave);
+      break;
+    case 'r':
+      logger.println("Restarting");
+      delay(100);
+      telnet.end();
+      delay(100);
+      ESP.restart();
       break;
     case 'q':
-      logger.println("Bye");
-      TelnetStream.flush();
-      TelnetStream.stop();
+      out.print("Bye\r\n");
+      telnet.stopLastClient();
       break;
+    default:
+      if (command < 127) {
+        out.printf("Unknown command '%c', press h for help\r\n", command);
+      }
+  }
+}
+
+void printBanner(Print &out) {
+  out.print("\r\n"
+    "  _                        ____                  _   _\r\n"
+    " | |_ ___  _ __   __ _ ___|___ \\ _ __ ___   __ _| |_| |_\r\n"
+    " | __/ _ \\| '_ \\ / _` / __| __) | '_ ` _ \\ / _` | __| __|\r\n"
+    " | || (_) | |_) | (_| \\__ \\/ __/| | | | | | (_| | |_| |_\r\n"
+    "  \\__\\___/| .__/ \\__,_|___/_____|_| |_| |_|\\__, |\\__|\\__|\r\n"
+    "          |_|                                 |_|\r\n\r\n");
+  out.printf("  Built %s %s, up %s\r\n", __DATE__, __TIME__, formatDuration(millis() / 1000).c_str());
+  out.print("  Press h for help, s for status\r\n"
+    "  Note: the connection closes each time Topas is read\r\n\r\n");
+}
+
+void printHelp(Print &out) {
+  out.print("\r\n--- Help -------------------------------\r\n"
+    "  h, ?  Show this help\r\n"
+    "  s     Show status\r\n"
+    "  v     Show translated values\r\n"
+    "  l     List raw registers\r\n"
+    "  i     Go to idle state\r\n"
+    "  t     Toggle sending of raw registers to MQTT (saves and restarts)\r\n"
+    "  r     Restart\r\n"
+    "  q     Close this connection\r\n\r\n");
+}
+
+void printRow(Print &out, const char *label, const String &value) {
+  out.printf("  %-16s %s\r\n", label, value.c_str());
+}
+
+void printStatus(Print &out) {
+  uint32_t now = millis();
+
+  out.print("\r\n--- Device -----------------------------\r\n");
+  printRow(out, "Firmware", String(__DATE__) + " " + __TIME__);
+  printRow(out, "Uptime", formatDuration(now / 1000));
+  printRow(out, "Last reset", resetReasonToText());
+  printRow(out, "Free memory", String(ESP.getFreeHeap() / 1024) + " kB (lowest " + String(ESP.getMinFreeHeap() / 1024) + " kB)");
+  printRow(out, "State", machineStateToText());
+
+  out.print("\r\n--- Wifi -------------------------------\r\n");
+  printRow(out, "SSID", WiFi.SSID());
+  printRow(out, "IP", WiFi.localIP().toString());
+  printRow(out, "Signal", String(WiFi.RSSI()) + " dBm");
+  printRow(out, "MAC", WiFi.macAddress());
+
+  out.print("\r\n--- MQTT -------------------------------\r\n");
+  printRow(out, "Server", String(eeprom.mqtt_server) + ":" + String(eeprom.mqtt_server_port));
+  printRow(out, "Connected", mqttClient.connected() ? String("yes") : "no (code " + String(mqttClient.state()) + ")");
+  printRow(out, "Topic", getTopic("#"));
+  printRow(out, "Send registers", eeprom.send_registers ? "on" : "off");
+
+  out.print("\r\n--- Topas ------------------------------\r\n");
+  printRow(out, "SSID", eeprom.topas_ssid);
+  printRow(out, "Password", eeprom.topas_password);
+  printRow(out, "URL", eeprom.topas_url);
+  printRow(out, "Poll interval", formatDuration(eeprom.poll_interval));
+  printRow(out, "Reads since boot", String(topas_reads));
+  if (topas_reads > 0) {
+    printRow(out, "Latest read", String(topas_requests_ok) + " of " + String(topas_requests) + " requests ok");
+  }
+  printRow(out, "Last response", topas_last_ok ? formatDuration((now - topas_last_ok) / 1000) + " ago" : String("none since boot"));
+  if (machine.currentState == State_Idle->index) {
+    uint32_t interval = eeprom.poll_interval * 1000UL;
+    uint32_t elapsed = now - idle_started;
+    printRow(out, "Next read", elapsed < interval ? "in " + formatDuration((interval - elapsed) / 1000) : String("now"));
+  }
+  printRow(out, "Registers", String(countRegisters()));
+  out.print("\r\n");
+}
+
+void printValues(Print &out) {
+  out.print("\r\n--- Values -----------------------------\r\n");
+  if (countRegisters() == 0) {
+    out.print("  No values read from Topas yet\r\n");
+  }
+  for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
+    if (register_table[i][0] == 0) {
+      continue;
     }
+    struct parsed_register parsed[MAX_PARSED_BUFFER];
+    parseTopasRegiser(register_table[i][0], register_table[i][1], parsed);
+    for (uint8_t j = 0; j < MAX_PARSED_BUFFER; j++) {
+      if (parsed[j].data != "") {
+        out.printf("  %-38s %s\r\n", parsed[j].data.c_str(), parsed[j].value.c_str());
+      }
+    }
+  }
+  out.print("\r\n");
+}
+
+void printRegisters(Print &out) {
+  out.print("\r\n--- Registers --------------------------\r\n"
+    "  Register   Value  TTL (s)\r\n");
+  for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
+    if (register_table[i][0] != 0) {
+      out.printf("  %8u  %6u  %7u\r\n", register_table[i][0], register_table[i][1], register_table[i][2]);
+    }
+  }
+  out.printf("  Total: %u\r\n\r\n", countRegisters());
+}
+
+uint16_t countRegisters(void) {
+  uint16_t count = 0;
+  for (uint16_t i = 0; i < (sizeof(register_table) / sizeof(register_table[0])); i++) {
+    if (register_table[i][0] != 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/* Format seconds as e.g. "2d 03:04:05" */
+String formatDuration(uint32_t seconds) {
+  char buffer[24];
+  snprintf(buffer, sizeof(buffer), "%lud %02lu:%02lu:%02lu", (unsigned long)(seconds / 86400), (unsigned long)(seconds / 3600 % 24),
+    (unsigned long)(seconds / 60 % 60), (unsigned long)(seconds % 60));
+  return String(buffer);
+}
+
+String resetReasonToText(void) {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:
+      return "Power on";
+    case ESP_RST_EXT:
+      return "External reset";
+    case ESP_RST_SW:
+      return "Software restart";
+    case ESP_RST_PANIC:
+      return "Crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+      return "Watchdog";
+    case ESP_RST_BROWNOUT:
+      return "Brownout (low voltage)";
+    default:
+      return "Unknown";
+  }
+}
+
+String machineStateToText(void) {
+  int state = machine.currentState;
+  if (state == State_Idle->index || state == State_SetupIdle->index || state == State_RegisterTableTTL->index) {
+    return "Idle";
+  }
+  if (state == State_SetupStream->index) {
+    return "Starting telnet";
+  }
+  if (state == State_SetupOta->index) {
+    return "Starting OTA";
+  }
+  if (state == State_SetupMqtt->index) {
+    return "Connecting to MQTT";
+  }
+  if (state == State_SendMqttReportParsed->index || state == State_SendMqttReportRegisters->index) {
+    return "Sending to MQTT";
+  }
+  if (state == State_DisconnectWifi->index) {
+    return "Disconnecting wifi";
+  }
+  if (state == State_EepromSave->index) {
+    return "Saving settings";
+  }
+  return "Other (" + String(state) + ")";
+}
+
+void TelnetConsole::begin(void) {
+  server.begin();
+}
+
+void TelnetConsole::end(void) {
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    clients[i].stop();
+  }
+  if (server) {
+    server.end();
+  }
+}
+
+void TelnetConsole::loop(void) {
+  if (!server) {
+    return;
+  }
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    if (clients[i].connected() || clients[i].available() > 0) {
+      continue;
+    }
+    clients[i].stop();
+    clients[i] = server.accept();
+    skip[i] = 0;
+    if (clients[i].connected()) {
+      ClientPrint out(*this);
+      out.index = i;
+      printBanner(out);
+    }
+  }
+}
+
+bool TelnetConsole::connected(void) {
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    if (clients[i].connected()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int TelnetConsole::read(void) {
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    while (clients[i].available() > 0) {
+      int c = clients[i].read();
+      if (c < 0) {
+        break;
+      }
+      if (skip[i] == 2) {
+        skip[i] = (c >= 251 && c <= 254) ? 1 : 0;  // only WILL, WONT, DO and DONT have an option
+      } else if (skip[i] == 1) {
+        skip[i] = 0;
+      } else if (c == 255) {
+        skip[i] = 2;
+      } else {
+        reply.index = i;
+        return c;
+      }
+    }
+  }
+  return -1;
+}
+
+Print &TelnetConsole::lastClient(void) {
+  return reply;
+}
+
+void TelnetConsole::stopLastClient(void) {
+  clients[reply.index].stop();
+}
+
+void TelnetConsole::write(const uint8_t *buffer, size_t size) {
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    writeClient(i, buffer, size);
+  }
+}
+
+/* NetworkClient::write can block for 10 seconds on every call if the client has stopped receiving (e.g. a sleeping
+   computer). Use a short timeout and drop the client, so telnet never stalls the rest of the program */
+size_t TelnetConsole::writeClient(uint8_t index, const uint8_t *buffer, size_t size) {
+  NetworkClient &client = clients[index];
+  size_t sent = 0;
+  uint32_t started = millis();
+
+  if (!client.connected()) {
+    return 0;
+  }
+  while (sent < size) {
+    int res = send(client.fd(), buffer + sent, size - sent, MSG_DONTWAIT);
+    if (res > 0) {
+      sent += res;
+    } else if ((errno != EAGAIN && errno != EWOULDBLOCK) || millis() - started >= WRITE_TIMEOUT) {
+      client.stop();
+      break;
+    } else {
+      delay(5);
+    }
+  }
+  return sent;
 }
 
 void led(bool state) {
@@ -765,7 +1081,7 @@ void led(bool state) {
 
 void ledRGB(uint8_t r, uint8_t g, uint8_t b) {
   rgb_driver.setLedColorData(0, r, g, b);
-        rgb_driver.show();   // Send color data to LED
+  rgb_driver.show();   // Send color data to LED
 }
 
 void ledBlink(void) {
@@ -790,11 +1106,11 @@ void rgbBlinkSlow(uint8_t r, uint8_t g, uint8_t b) {
 
 /* Override serial print */
 size_t MySerial::write(uint8_t val) {
-    TelnetStream.write(val);
+    telnet.write(&val, 1);
     return Serial.write(val);
 }
 size_t MySerial::write(const uint8_t *buffer, size_t size) {
-    TelnetStream.write(buffer, size);
+    telnet.write(buffer, size);
     return Serial.write(buffer, size);
 }
 
@@ -812,15 +1128,18 @@ String getTopic(String t) {
 bool getSaveRegistry(uint16_t e, uint16_t t) {
   String http_data;  // Receive buffer for data from http request
 
+  topas_requests++;
   http_data = fetchRegistry(e, t);
   if (http_data.length() == 0) {
     logger.println("Topas: no data");
     return false;
   }
-  if (!parseRegister(http_data)) {
+  if (!parseRegister(http_data, e, t)) {
     logger.println("Topas: problem parse");
     return false;
   }
+  topas_requests_ok++;
+  topas_last_ok = millis();
   return true;
 }
 
@@ -856,45 +1175,57 @@ String fetchRegistry(uint16_t e, uint16_t t) {
   return http_data;
 }
 
-bool parseRegister(String http_data) {
+/* Parse response from Topas, a hex string like " 73 0B 00 F1 03 01 00 31 32 ... 0D"
+   byte 3: status (0xF1 = ok, 0xFF = error), byte 5-6: first register, byte 7-: values, last 5 bytes: trailer */
+bool parseRegister(const String &http_data, uint16_t first_reg, uint16_t count) {
+  const uint16_t MAX_BYTES = 500;
+  uint8_t buffer[MAX_BYTES];
   uint16_t len = 0;
-  uint16_t u16_buffer[500];  // Data buffer when parsing http_data
 
-  // Convert hex string to dec array
-  for (uint16_t i = 0; i < http_data.length(); i = i + 3) {
-    // http_data[i] = " "
-    // http_data[i + 1] = "7"
-    // http_data[i + 2] = "3"
-
-    // Serial.println("DEBUG " + String(http_data[i]));
-    // Serial.println("DEBUG " + String(http_data[i + 1]));
-    // Serial.println("DEBUG " + String(http_data[i + 2]));
-    String data = String(http_data[i + 1]) + String(http_data[i + 2]);
-    int data_dec = strtol(data.c_str(), NULL, 16);
-    // Serial.println("DEBUG value: " + String(data_dec));
-    u16_buffer[len] = data_dec;
-    len = len + 1;
+  // Convert hex string to bytes, ignore whitespace
+  uint8_t digits = 0;
+  uint8_t current = 0;
+  for (unsigned int i = 0; i < http_data.length(); i++) {
+    char c = http_data[i];
+    if (isspace((unsigned char)c)) {
+      continue;
+    }
+    if (!isxdigit((unsigned char)c)) {
+      logger.println("Topas: response is not hex");
+      return false;
+    }
+    uint8_t nibble = (c <= '9') ? c - '0' : (c | 0x20) - 'a' + 10;
+    current = (current << 4) | nibble;
+    digits++;
+    if (digits == 2) {
+      if (len >= MAX_BYTES) {
+        logger.println("Topas: response too long");
+        return false;
+      }
+      buffer[len++] = current;
+      digits = 0;
+      current = 0;
+    }
   }
 
-  // u16_buffer is now int array with decimal numbers
-  // Serial.println("DEBUG1: " + String(u16_buffer[0]));
-  // Serial.println("DEBUG2: " + String(u16_buffer[1]));
+  if (digits != 0 || len < 14) {  // header (7) + at least one value (2) + trailer (5)
+    logger.println("Topas: response incomplete");
+    return false;
+  }
+  if (buffer[3] != 0xF1) {
+    logger.println("Topas: error response, status " + String(buffer[3]) + " code " + String(buffer[5]));
+    return false;
+  }
+  uint16_t reg = buffer[5] | (buffer[6] << 8);
+  if (reg != first_reg) {
+    logger.println("Topas: unexpected register " + String(reg) + ", expected " + String(first_reg));
+    return false;
+  }
 
-  uint16_t i = 0;
-  uint16_t reg = 0;
-  uint16_t value = 0;
-  while (i < (len - 5)) {
-    if (i == 5) {
-       reg = (255 & u16_buffer[i]) + (u16_buffer[i + 1] << 8 & 65280);
-    } else if (i > 6) {
-      value = (255 & u16_buffer[i]) + (u16_buffer[i + 1] << 8 & 65280);
-      // Serial.println("DEBUG reg: " + String(reg));
-      // Serial.println("DEBUG val: " + String(value));
-      saveRegister(reg, value);
-      reg += 1;
-      i += 1;
-    }
-    i += 1;
+  for (uint16_t i = 7; i + 1 < len - 5 && count > 0; i += 2) {
+    saveRegister(reg, buffer[i] | (buffer[i + 1] << 8));
+    reg++;
+    count--;
   }
   return true;
 }
@@ -977,7 +1308,7 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
       list_of_parsed_registers[0].value = stateToText(value);
       break;
     case 69:
-      list_of_parsed_registers[0].data = "Pr3";
+      list_of_parsed_registers[0].data = "Pr2";
       list_of_parsed_registers[0].value = stateToText(value);
       break;
     case 70:
@@ -1130,7 +1461,7 @@ void parseTopasRegiser(uint16_t reg, int16_t value, struct parsed_register list_
       list_of_parsed_registers[0].data = "duration_denitri_recirculation";  // in minutes
       break;
     case 11025:
-      list_of_parsed_registers[0].data = "amount_cleated_water_today";  // in m3
+      list_of_parsed_registers[0].data = "amount_cleared_water_today";  // in m3
       break;
 
     case 11047:
@@ -1291,7 +1622,7 @@ String stateToText(int state) {
     case 13:
       return "Indication of water discharge";
     case 14:
-      return " Chemicals 2";  // Flockningsmedel 2
+      return "Chemicals 2";  // Flockningsmedel 2
   }
   return "Unknown";
 }

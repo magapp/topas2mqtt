@@ -14,7 +14,7 @@ RGB-led driver: pin 16
 ## Funktioner
 För att konfigurera wifi, mqtt-server och lite annat, håll in knappen vid uppstart. Då startas det upp ett nytt nätverk (AP) som heter "configure-<mac>" där du kan ansluta och ställa in allt.
 
-Mjukvaran har också ArduinoOTA installerat så det går bra att uppdatera mjukvaran via IP. För att kunna debugga är även TelnetStream med som gör att du kan telnet in till IP så ser du debug konsol.
+Mjukvaran har också ArduinoOTA installerat så det går bra att uppdatera mjukvaran via IP. För att kunna debugga går det att telnetta in till IP, då visas en debug-konsol. Tryck `h` eller `?` för hjälp och `s` för status. Anslutningen stängs varje gång Topas läses av.
 
 Huvudelen består av en state-machine som i tur och ordning ansluter till internet (wifi), mqtt-server, skickar allt data, ansluter sedan till topas (wifi), hämtar data, paus, börja om, osv..
 
@@ -136,3 +136,9 @@ Register 11051 - Mode
         2: Manual
         3: Service
 ```
+
+Build:
+
+arduino-cli compile --fqbn "esp32:esp32:esp32" --output-dir build .
+
+python3 ~/Library/Arduino15/packages/esp32/hardware/esp32/3.1.3/tools/espota.py -r -i 192.168.6.161 -p 3232 -P 3233 -f build/topas2mqtt.ino.bin
